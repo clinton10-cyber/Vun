@@ -171,3 +171,23 @@ users only as a generic unavailable message.
 ## Legal
 
 Only scan websites you own or have explicit written permission to test.
+
+## Static-site context
+
+The scanner now classifies the page before scoring headers. If no login,
+payment, account form, finance/auth API, or session cookie is found, the
+page is treated as static or low sensitivity:
+
+- Missing CSP, nosniff, clickjacking, referrer, and permissions headers
+  become low or info hardening suggestions, not medium vulnerabilities.
+- A versionless Server header such as `Server: Vercel` is not reported.
+- Analytics and preference cookies are separated from session cookies.
+- The bad-user panel does not invent logged-in, payment, or upload
+  scenarios for header hardening items on a static page.
+- Generic Nuclei duplicates of the built-in header checks, plus tech and
+  WAF detection, are filtered out.
+- Contact and newsletter forms, external form services, and APIs that
+  reply `{"authenticated": false}` no longer produce generic findings.
+
+Login, payment, wallet, admin, and session pages keep the stronger
+severities.

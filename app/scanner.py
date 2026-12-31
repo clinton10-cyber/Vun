@@ -13,6 +13,27 @@ logger = logging.getLogger(__name__)
 VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
 
 
+GENERIC_NUCLEI_TERMS = (
+    "missing-security-headers", "missing security headers",
+    "content-security-policy", "x-frame-options", "clickjacking",
+    "strict-transport-security", "x-content-type-options",
+    "referrer-policy", "permissions-policy", "tech-detect",
+    "waf-detect", "technology detection", "cookie without",
+    "server header", "x-powered-by",
+)
+
+
+def _is_generic_nuclei(finding):
+    # Nuclei repeats the built-in header checks and adds tech detection.
+    # Those generic items made static pages look vulnerable.
+    haystack = " ".join([
+        str(finding.get("template_id") or ""),
+        str(finding.get("name") or ""),
+        str(finding.get("detail") or ""),
+    ]).lower()
+    return any(term in haystack for term in GENERIC_NUCLEI_TERMS)
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -149,7 +170,9 @@ def run_scan(scan_id, url, mode, scans):
         if mode in ("safe", "active"):
             nuclei_findings, nuclei_available = _run_nuclei(target, mode)
             scan["nuclei_available"] = nuclei_available
-            findings.extend(nuclei_findings)
+            findings.extend(
+                f for f in nuclei_findings if not _is_generic_nuclei(f)
+            )
         else:
             scan["nuclei_available"] = bool(shutil.which("nuclei"))
 

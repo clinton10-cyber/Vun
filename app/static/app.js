@@ -62,9 +62,14 @@ async function pollScan(scanId, attempts, networkErrors) {
       btn.disabled = false;
       return;
     }
+    const allFindings = scan.findings || [];
+    const serious = allFindings.filter(function (f) {
+      return ['critical', 'high', 'medium'].indexOf(safeSeverity(f.severity)) >= 0;
+    }).length;
     statusEl.textContent =
       'Status: ' + scan.status +
-      ' | Findings: ' + (scan.findings ? scan.findings.length : 0);
+      ' | Findings: ' + allFindings.length +
+      ' (' + serious + ' medium or higher, rest low/info hardening)';
 
     if (scan.status === 'completed') {
       btn.disabled = false;
@@ -159,6 +164,9 @@ function renderFindings(findings, aiEnabled, badUserSummary) {
     const rem = f.remediation ? '<div class="rem">Fix: ' + escapeHtml(f.remediation) + '</div>' : '';
     const matched = f.matched_at ? '<div class="rem">URL: ' + escapeHtml(f.matched_at) + '</div>' : '';
     const category = f.category ? '<span class="category">' + escapeHtml(String(f.category).replace(/_/g, ' ')) + '</span>' : '';
+    const contextBadge = f.context === 'static'
+      ? '<span class="category">static page</span>'
+      : (f.context === 'low' ? '<span class="category">low sensitivity</span>' : '');
     let refs = '';
     if (Array.isArray(f.reference)) {
       refs = f.reference
@@ -196,7 +204,7 @@ function renderFindings(findings, aiEnabled, badUserSummary) {
     }
 
     return '<div class="finding ' + sev + '">' +
-      '<span class="sev ' + sev + '">' + escapeHtml(sev) + '</span>' + category + escapeHtml(detail) +
+      '<span class="sev ' + sev + '">' + escapeHtml(sev) + '</span>' + category + contextBadge + escapeHtml(detail) +
       matched + rem + refs + aiHtml +
     '</div>';
   }).join('');

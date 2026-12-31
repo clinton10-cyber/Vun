@@ -60,7 +60,9 @@ TEST_KEY_RE = re.compile(r"\b(?:sk|pk)_test_[A-Za-z0-9]{16,}\b")
 WEBHOOK_RE = re.compile(r"https?://[^\s\"'<>]*webhook[^\s\"'<>]*|/[A-Za-z0-9/_-]*webhook[A-Za-z0-9/_-]*", re.IGNORECASE)
 FINANCE_API_RE = re.compile(r"/api/[A-Za-z0-9/_-]*(?:transfer|withdraw|wallet|balance|payment|checkout|transaction)[A-Za-z0-9/_-]*", re.IGNORECASE)
 ROLE_ADMIN_JS_RE = re.compile(r"(?:role|is_admin|isAdmin|user_type|account_type)\s*[:=]\s*[\"'](?:admin|superadmin|super_admin)[\"']", re.IGNORECASE)
-TOKEN_STORAGE_RE = re.compile(r"(?:localStorage|sessionStorage)\.setItem\(\s*[\"'][^\"']*(?:token|jwt|auth)[^\"']*[\"']", re.IGNORECASE)
+TOKEN_STORAGE_RE = re.compile(r"(?:localStorage|sessionStorage)\.setItem\(\s*[\"'][^\"']*(?:token|jwt|session|refresh)[^\"']*[\"']", re.IGNORECASE)
+SESSION_COOKIE_RE = re.compile(r"(sess|auth|token|jwt|login|account|csrf|xsrf|remember)", re.IGNORECASE)
+AUTH_API_RE = re.compile(r"/api/[A-Za-z0-9/_-]*(?:auth|login|session|account|profile|users|admin)[A-Za-z0-9/_-]*", re.IGNORECASE)
 CAPTCHA_RE = re.compile(r"recaptcha|hcaptcha|turnstile", re.IGNORECASE)
 
 
@@ -209,6 +211,62 @@ def _is_payment_form(form):
     )
 
 
+def classify_page_surface(body, headers=None, cookie_names=None):
+    # Context matters. A static countdown page with no login, payment,
+    # account form, or session cookie should not get the same medium
+    # header findings and scary bad-user text as a wallet or admin app.
+    body = body or ""
+    page = _parse_page(body)
+    forms = page["forms"]
+    links = page["links"]
+    has_password = any(_has_password(f) for f in forms)
+    has_login = any(_is_login_form(f) for f in forms)
+    has_register = any(_is_register_form(f) for f in forms)
+    has_payment = any(_is_payment_form(f) for f in forms)
+    sensitive_form = any(
+        any(word in _form_label(f) for word in (
+            "transfer", "withdraw", "wallet", "balance", "admin", "role",
+            "password", "checkout", "payment",
+        ))
+        for f in forms
+    )
+    account_link = any(
+        re.search(r"/(login|signin|sign-in|register|signup|sign-up|admin|account|dashboard|checkout)(/|$|\?)",
+                  urlparse(urljoin("https://example.invalid/", href)).path.lower())
+        for href in links
+    )
+    finance_api = bool(FINANCE_API_RE.search(body))
+    auth_api = bool(AUTH_API_RE.search(body))
+    session_cookie = any(
+        SESSION_COOKIE_RE.search(str(name or ""))
+        for name in (cookie_names or [])
+    )
+    sensitive = bool(
+        has_password or has_payment or has_register or sensitive_form
+        or finance_api or auth_api or session_cookie
+    )
+    if sensitive:
+        sensitivity = "sensitive"
+    elif forms or account_link:
+        sensitivity = "low"
+    else:
+        sensitivity = "static"
+    return {
+        "sensitivity": sensitivity,
+        "is_static": sensitivity == "static",
+        "is_low_sensitivity": sensitivity != "sensitive",
+        "has_form": bool(forms),
+        "has_password": has_password,
+        "has_login": has_login,
+        "has_register": has_register,
+        "has_payment": has_payment,
+        "has_account_link": account_link,
+        "has_finance_api": finance_api,
+        "has_auth_api": auth_api,
+        "has_session_cookie": session_cookie,
+    }
+
+
 def analyze_page(url, body, headers=None):
     # Passive analysis of one fetched page. This runs in every mode.
     findings = []
@@ -303,8 +361,11 @@ def analyze_page(url, body, headers=None):
         ))
 
     if ROLE_ADMIN_JS_RE.search(body):
+        signup_surface = any(_is_register_form(f) for f in forms) or bool(
+            re.search(r"(register|signup|sign-up|create[-_ ]?user|create[-_ ]?account)", lower)
+        )
         add(_finding(
-            "admin_role_in_client_code", "high",
+            "admin_role_in_client_code", "high" if signup_surface else "medium",
             "Client code appears to send an admin role value when creating or updating a user",
             "The server must ignore any role sent by the browser. New users should always start as normal users, and only an existing admin should be able to promote an account.",
             "admin_creation", url,
@@ -412,13 +473,22 @@ def analyze_page(url, body, headers=None):
                 re.search(r"(csrf|xsrf|authenticity|_token)", (i.get("name") or i.get("id") or "").lower())
                 for i in form.get("inputs", [])
             )
-            if not has_csrf:
+            external_form = bool(
+                action_host and parsed_url.hostname and action_host != parsed_url.hostname
+            )
+            if not has_csrf and not (
+                external_form and not (sensitive_action or is_payment or _has_password(form))
+            ):
                 if sensitive_action or is_payment:
                     severity = "high"
                 elif is_login or is_register:
                     severity = "low"
+                elif any(word in label for word in (
+                    "search", "newsletter", "subscribe", "contact", "comment", "feedback"
+                )):
+                    severity = "info"
                 else:
-                    severity = "medium"
+                    severity = "low"
                 add(_finding(
                     "missing_csrf_token", severity,
                     "POST form to %s has no visible CSRF token" % urlparse(action_url).path,
@@ -462,7 +532,8 @@ def analyze_page(url, body, headers=None):
             name = (item.get("name") or item.get("id") or "").lower()
             if re.search(r"(otp|one[-_]?time|verification[-_]?code)", name) or item.get("autocomplete") == "one-time-code":
                 add(_finding(
-                    "otp_bruteforce_surface", "medium",
+                    "otp_bruteforce_surface",
+                    "medium" if form.get("method") == "post" else "low",
                     "OTP or verification code field found",
                     "Limit OTP attempts per account and per IP, expire codes quickly, invalidate a code after a few wrong tries, and alert on repeated failures.",
                     "rate_limit", url,
@@ -481,7 +552,7 @@ def analyze_page(url, body, headers=None):
             ))
         elif re.search(r"(^|/)(admin|administrator|wp-admin|phpmyadmin)(/|$)", path):
             add(_finding(
-                "admin_link_public", "low",
+                "admin_link_public", "info",
                 "Public page links to an admin route: %s" % path,
                 "Admin login pages should have MFA, rate limiting, and ideally an IP allowlist or VPN. Do not rely on hiding the URL alone.",
                 "admin", url,
@@ -595,7 +666,10 @@ def _probe_admin(base, request_func, baseline, sleep_seconds):
                 accessible.append(path)
             elif has_login:
                 login_pages.append(path)
-            elif "admin" in lower:
+            elif "admin" in _title(body) or any(
+                phrase in lower
+                for phrase in ("admin login", "administrator login", "admin sign in")
+            ):
                 login_pages.append(path)
         elif status in (301, 302, 303, 307, 308) and "login" in location:
             protected.append(path)
@@ -655,9 +729,9 @@ def _probe_sensitive_files(base, request_func, baseline, sleep_seconds):
             continue
         if result["status"] == 200 and not _looks_like_baseline(result, baseline):
             body = result.get("body") or ""
-            # Reuse hash and secret detection on exposed files, redacted.
-            findings.extend(analyze_page(base + path, body, result.get("headers")))
             if _sensitive_marker(path, body, result.get("headers")):
+                # Reuse hash and secret detection on exposed files, redacted.
+                findings.extend(analyze_page(base + path, body, result.get("headers")))
                 findings.append(_finding(
                     "sensitive_file_exposed", "critical",
                     "Sensitive file appears publicly accessible: %s" % path,
@@ -714,6 +788,12 @@ def _probe_apis(base, request_func, baseline, sleep_seconds):
             category = "admin"
         else:
             category = "sender_verification"
+        unauthenticated_reply = bool(re.search(
+            r'"authenticated"\s*:\s*false|unauthorized|not authenticated|'
+            r'login required|authentication required', lower))
+        if unauthenticated_reply and not data_marker:
+            protected.append(path)
+            continue
         if data_marker:
             findings.append(_finding(
                 "unauthenticated_api_data", "critical" if category in ("finance", "admin") else "high",
@@ -724,7 +804,7 @@ def _probe_apis(base, request_func, baseline, sleep_seconds):
             findings.extend(analyze_page(base + path, body, result.get("headers")))
         else:
             findings.append(_finding(
-                "unauthenticated_api_response", "medium",
+                "unauthenticated_api_response", "low",
                 "API endpoint returned JSON without authentication: %s. Verify it contains no private data." % path,
                 "Confirm anonymous users should see this response. Private account, wallet, and admin APIs should return 401 or 403 without a valid session.",
                 category, base + path,
@@ -782,7 +862,7 @@ def _probe_cors(url, request_func):
         )]
     if acao == "https://evil.example":
         return [_finding(
-            "cors_reflects_origin", "medium",
+            "cors_reflects_origin", "low",
             "CORS reflects an untrusted Origin header",
             "Use an allowlist of trusted origins for CORS, especially on account, finance, and admin APIs.",
             "sender_verification", url,
@@ -897,12 +977,8 @@ def _probe_rate_limit(url, request_func, sleep_seconds):
     session = requests.Session() if request_func is _request else None
     login_url, form, initial_body = _find_login_form(url, request_func, session=session)
     if not form:
-        return [_finding(
-            "login_rate_limit_not_tested", "info",
-            "No login form was found, so login rate limiting could not be tested",
-            "Protect login, OTP, and password reset with per-account and per-IP rate limits, progressive delays, and MFA for admins.",
-            "rate_limit", url,
-        )]
+        # A static page with no login has no login rate-limit issue.
+        return []
     if form.get("method") != "post":
         return [_finding(
             "login_rate_limit_not_tested", "info",

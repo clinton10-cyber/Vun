@@ -138,3 +138,18 @@ security holes in the scanner itself.
   or the provider fails, so the feature still works without an AI key.
 - AI actions are cleaned, deduplicated, length-limited, and obvious
   payload or command text is filtered out before display.
+
+## Static-site false positives
+
+- A static countdown page was getting medium header findings and
+  bad-user text about logged-in users, payments, and uploads that the
+  page does not have. Page surface classification now downgrades header
+  items on static and low-sensitivity pages and labels them hardening.
+- Versionless Server headers, non-session cookies, external contact
+  forms, newsletter CSRF, public admin links, CORS reflection without
+  credentials, generic public JSON, and unauthenticated API replies
+  were all over-reported. Severities and detection were tightened.
+- Active mode no longer reports "no login form found" as a finding on
+  sites with no login.
+- Generic Nuclei header and tech-detection duplicates are filtered so
+  they do not repeat the built-in checks.

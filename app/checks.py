@@ -6,7 +6,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from requests.packages.urllib3.exceptions import InsecureRequestWarning
 
-from .deep_checks import analyze_page
+from .deep_checks import SESSION_COOKIE_RE, analyze_page, classify_page_surface
 from .security import validate_public_url
 
 logger = logging.getLogger(__name__)
@@ -18,10 +18,12 @@ def _truncate(value, limit=160):
     return text[:limit]
 
 
-def _finding(kind, severity, detail, remediation=""):
+def _finding(kind, severity, detail, remediation="", context=""):
     item = {"type": kind, "severity": severity, "detail": detail, "source": "custom"}
     if remediation:
         item["remediation"] = remediation
+    if context:
+        item["context"] = context
     return item
 
 
@@ -158,6 +160,18 @@ def run_custom_checks(url):
         headers = response.headers
         parsed = urlparse(final_url)
         is_https = parsed.scheme == "https"
+        body = _read_body(response)
+        surface = classify_page_surface(
+            body, headers, [cookie.name for cookie in cookies]
+        )
+        sensitivity = surface["sensitivity"]
+        low_sensitivity = surface["is_low_sensitivity"]
+        is_static = surface["is_static"]
+
+        def header_sev(normal, reduced="low"):
+            # Missing headers on a static page are hardening, not the
+            # same risk as on a login, wallet, or admin page.
+            return reduced if low_sensitivity else normal
 
         if response.status_code >= 400:
             findings.append(_finding(
@@ -167,25 +181,28 @@ def run_custom_checks(url):
 
         if not is_https:
             findings.append(_finding(
-                "insecure_transport", "high",
+                "insecure_transport", "high" if not low_sensitivity else "medium",
                 "Site served over HTTP, not HTTPS",
                 "Enable HTTPS and redirect HTTP to HTTPS.",
+                context=sensitivity,
             ))
         else:
             hsts = headers.get("Strict-Transport-Security")
             if not hsts:
                 findings.append(_finding(
-                    "missing_header", "medium",
+                    "missing_header", header_sev("medium", "low"),
                     "Missing HSTS header",
                     "Add Strict-Transport-Security, for example max-age=31536000; includeSubDomains.",
+                    context=sensitivity,
                 ))
             else:
                 match = re.search(r"max-age\s*=\s*(\d+)", hsts, re.IGNORECASE)
                 if not match or int(match.group(1)) < 15552000:
                     findings.append(_finding(
-                        "weak_header", "low",
+                        "weak_header", header_sev("low", "info"),
                         "HSTS header is present but max-age is missing or under 180 days",
                         "Set HSTS max-age to at least 15552000, ideally 31536000.",
+                        context=sensitivity,
                     ))
 
         csp = headers.get("Content-Security-Policy") or ""
@@ -199,60 +216,69 @@ def run_custom_checks(url):
 
         if not csp:
             findings.append(_finding(
-                "missing_header", "medium",
+                "missing_header", header_sev("medium", "low"),
                 "Missing Content-Security-Policy header",
                 "Add a Content-Security-Policy that only allows scripts and resources you trust.",
+                context=sensitivity,
             ))
         else:
             script_policy = directives.get("script-src", directives.get("default-src", ""))
             if "'unsafe-inline'" in script_policy:
                 findings.append(_finding(
-                    "weak_header", "medium",
+                    "weak_header", header_sev("medium", "low"),
                     "Content-Security-Policy allows inline scripts (unsafe-inline)",
                     "Remove unsafe-inline from script-src and move scripts into files or use nonces.",
+                    context=sensitivity,
                 ))
             if "*" in script_policy.split():
                 findings.append(_finding(
-                    "weak_header", "medium",
+                    "weak_header", header_sev("medium", "low"),
                     "Content-Security-Policy allows scripts from any origin (wildcard)",
                     "Replace the script-src wildcard with the specific origins you trust.",
+                    context=sensitivity,
                 ))
 
         xcto = (headers.get("X-Content-Type-Options") or "").strip().lower()
         if xcto != "nosniff":
             findings.append(_finding(
-                "missing_header", "medium",
+                "missing_header", header_sev("medium", "low"),
                 "Missing or incorrect X-Content-Type-Options header",
                 "Set X-Content-Type-Options to nosniff.",
+                context=sensitivity,
             ))
 
         xfo = (headers.get("X-Frame-Options") or "").strip().upper()
         if xfo not in ("DENY", "SAMEORIGIN") and "frame-ancestors" not in directives:
             findings.append(_finding(
-                "missing_header", "medium",
+                "missing_header",
+                header_sev("medium", "info" if is_static else "low"),
                 "Missing clickjacking protection (X-Frame-Options or CSP frame-ancestors)",
                 "Set X-Frame-Options to DENY or SAMEORIGIN, or add frame-ancestors to your CSP.",
+                context=sensitivity,
             ))
 
         referrer = (headers.get("Referrer-Policy") or "").strip().lower()
         if not referrer:
             findings.append(_finding(
-                "missing_header", "low",
+                "missing_header", header_sev("low", "info"),
                 "Missing Referrer-Policy header",
                 "Add Referrer-Policy, for example strict-origin-when-cross-origin.",
+                context=sensitivity,
             ))
         elif referrer == "unsafe-url":
             findings.append(_finding(
-                "weak_header", "low",
+                "weak_header", header_sev("low", "info"),
                 "Referrer-Policy is unsafe-url, which leaks full URLs to other sites",
                 "Use strict-origin-when-cross-origin or stricter.",
+                context=sensitivity,
             ))
 
         if not headers.get("Permissions-Policy"):
             findings.append(_finding(
-                "missing_header", "low",
+                "missing_header", header_sev("low", "info"),
                 "Missing Permissions-Policy header",
                 "Add a Permissions-Policy that disables browser features you do not use.",
+                context=sensitivity,
             ))
 
         for cookie in cookies:
@@ -267,30 +293,53 @@ def run_custom_checks(url):
             elif str(same_site).lower() == "none" and not cookie.secure:
                 issues.append("SameSite=None without Secure flag")
             if issues:
-                severity = "medium" if any("Secure" in i or "HttpOnly" in i for i in issues) else "low"
+                session_like = bool(SESSION_COOKIE_RE.search(str(cookie.name or "")))
+                if session_like:
+                    severity = "medium" if any("Secure" in i or "HttpOnly" in i for i in issues) else "low"
+                    detail = "Cookie '%s': %s" % (_truncate(cookie.name, 60), ", ".join(issues))
+                    remediation = "Set Secure, HttpOnly, and SameSite=Lax or Strict on cookies that do not need cross-site access."
+                else:
+                    # Analytics and preference cookies often need JavaScript
+                    # access, so missing HttpOnly there is not a session risk.
+                    severity = "info"
+                    detail = "Non-session cookie '%s': %s" % (
+                        _truncate(cookie.name, 60), ", ".join(issues))
+                    remediation = "Set Secure and SameSite where possible. HttpOnly is mainly for session and auth cookies."
                 findings.append(_finding(
-                    "cookie_issue", severity,
-                    "Cookie '%s': %s" % (_truncate(cookie.name, 60), ", ".join(issues)),
-                    "Set Secure, HttpOnly, and SameSite=Lax or Strict on cookies that do not need cross-site access.",
+                    "cookie_issue", severity, detail, remediation,
+                    context=sensitivity,
                 ))
 
         server = headers.get("Server")
-        if server:
+        if server and re.search(r"\d+\.\d+|/\d", str(server)):
             findings.append(_finding(
-                "info_disclosure", "low",
-                "Server header exposed: %s" % _truncate(server),
-                "Consider removing or obscuring the Server header.",
+                "info_disclosure", header_sev("low", "info"),
+                "Server header exposes a version: %s" % _truncate(server),
+                "Consider removing the version from the Server header.",
+                context=sensitivity,
             ))
 
         powered_by = headers.get("X-Powered-By")
-        if powered_by:
+        if powered_by and (
+            re.search(r"\d+\.\d+|/\d", str(powered_by)) or not low_sensitivity
+        ):
             findings.append(_finding(
-                "info_disclosure", "low",
+                "info_disclosure", header_sev("low", "info"),
                 "X-Powered-By header exposed: %s" % _truncate(powered_by),
                 "Remove the X-Powered-By header.",
+                context=sensitivity,
             ))
 
-        body = _read_body(response)
+        if is_static and any(
+            f.get("type") in ("missing_header", "weak_header", "info_disclosure", "cookie_issue")
+            for f in findings
+        ):
+            findings.insert(0, _finding(
+                "static_site_context", "info",
+                "Static page context: no login, payment, account form, or session cookie was found on this page, so header items are hardening suggestions, not proven vulnerabilities.",
+                context="static",
+            ))
+
         findings.extend(analyze_page(final_url, body, headers))
 
         return findings
